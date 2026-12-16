@@ -129,9 +129,10 @@ def _first(fields: FieldMap, no: int, wire_type: int) -> Any | None:
 
 
 if TYPE_CHECKING:
-    from custom_components.ecoflow_cloud.entities import BaseSensorEntity, EcoFlowDictEntity
+    from custom_components.ecoflow_cloud.entities import EcoFlowDictEntity
 
-    _CircuitNamedBase = BaseSensorEntity
+    # Both mixins use only what every data entity has, so sensors and binary sensors share them.
+    _CircuitNamedBase = EcoFlowDictEntity
     _PanelStateBase = EcoFlowDictEntity
 else:
     _CircuitNamedBase = object
