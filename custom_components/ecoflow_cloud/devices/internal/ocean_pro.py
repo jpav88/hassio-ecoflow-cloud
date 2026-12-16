@@ -25,30 +25,44 @@ import time
 from collections.abc import Iterator
 from typing import Any, override
 
+from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.select import SelectEntity
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import UnitOfApparentPower, UnitOfReactivePower
 
 from custom_components.ecoflow_cloud.api import EcoflowApiClient
+from custom_components.ecoflow_cloud.binary_sensor import MiscBinarySensorEntity
+from custom_components.ecoflow_cloud.devices import const
 from custom_components.ecoflow_cloud.devices.internal.delta_pro_3 import DeltaPro3
 from custom_components.ecoflow_cloud.devices.internal.smart_home_panel_3 import (
     WIRE_F32,
+    WIRE_LEN,
+    WIRE_VARINT,
     FieldMap,
     SmartHomePanel3,
+    _CircuitNamed,
     _first,
     _parse_fields,
 )
 from custom_components.ecoflow_cloud.sensor import (
     AmpSensorEntity,
-    CentivoltSensorEntity,
+    CyclesSensorEntity,
+    EnergyStorageSensorEntity,
     FrequencySensorEntity,
+    InEnergySensorEntity,
     InWattsSensorEntity,
+    MilliampSensorEntity,
+    MilliVoltSensorEntity,
     MiscSensorEntity,
+    OutEnergySensorEntity,
     OutWattsSensorEntity,
     QuotaScheduledStatusSensorEntity,
     QuotaStatusSensorEntity,
+    RemainSensorEntity,
     SolarPowerSensorEntity,
+    StateOfHealthSensorEntity,
     TempSensorEntity,
     VoltSensorEntity,
     WattsSensorEntity,
@@ -127,8 +141,9 @@ PCS_P_MAX = 20_000.0  # per-leg magnitude ceiling; abs above this is reuse noise
 # which held in 687 of the 696 captured frames carrying 517 (the rest read exactly 0 with
 # the battery idle). It is sent only when it changes, so an absent field means "unchanged",
 # and the sensor keeps its value. It replaces two earlier approaches:
-# - Per-pack field 44 (cmdFunc=32 / cmdId=177) decodes to impossible values while charging
-#   (~122 kW per pack, ~15 kA), and clamping it froze the sensor for a whole charge.
+# - Summing the per-pack readings (cmdFunc=32 / cmdId=177): an earlier attempt read pack field
+#   44 as watts, so a night charge looked like ~122 kW per pack. Field 44 is the pack current in
+#   mA (122,574 mA = 122.6 A per pack at a 20 kW bank charge) — see the battery pack note below.
 # - Recomputing sum(pv1..pv8) + PCS here drifted from the inverter's figure: the string
 #   powers and field 517 are not always sampled together (up to ~1.2 kW apart under fast
 #   changes), daytime frames without string fields dropped solar entirely, and an idle
@@ -143,19 +158,59 @@ BATT_P_MAX = 30_000.0  # bank charge/discharge peaks ~21 kW; abs above this is r
 # number. These field numbers are small (slot=5) and recur inside unrelated nested
 # submessages, so a top-level-first match grabbed the wrong occurrence: it collapsed all packs
 # to one slot (reporting 1 pack, not 4).
-# Voltage (field 45) is a real measurement (10 mV/count -> V = /100, ~398 V, matching the
-# EF-BP-10 datasheet's 400 V / 380-550 V rating); pack count is a real count. Per-pack
-# current (field 43) has an unsettled scale, so it is surfaced RAW (no amp unit), and
-# field 44 is the impossible-value field the module note above rejects (battery power comes
-# from 254/21 field 518 instead). Each 32/177 message carries ONE pack, tagged by slot (a
-# single MQTT frame often batches several of them; see _decode_envelopes), so bank figures
-# accumulate per slot: voltage AVERAGES, current SUMS, packs = slot count.
+# The frame is the pack's BpCloudHeartbeatReport (the app's bms_cloud.proto, published in
+# caunt/EcoFlow-HTTP-API); the names in brackets below are that proto's. Each field was checked
+# on four packs over four months of captures:
+# - Voltage [bp_bat_vol, 45] is the pack's own voltage in mV: ~40.5 V from 12 LFP cells of
+#   3.29-3.60 V. The ~400 V of the EF-BP-10 datasheet is the pack's DC-DC output [bp_bus_vol, 49].
+# - Current [bp_bat_cur, 44] is in mA, and current x voltage gives the pack power
+#   [bp_bat_pwr, 43] on every frame (30,261 of 30,261 across a night charge).
+# - The lifetime counters [bp_accu_chg_energy, 27 / bp_accu_dsg_energy, 28] are Wh into and
+#   out of the pack: over 5.7 h each moved within 1-4% of that pack's own power integrated.
+# - Cycles [bp_cycles, 22] = lifetime discharge Ah [26] / design capacity [24], exact on every
+#   capture. State of health [bp_soh, 19] and the measured [bp_real_soh, 21] read 100.0 on every
+#   pack so far; the cycle-count estimate [bp_cycle_soh, 20] drifts down (99.6 in August, 99.1
+#   in December).
+# - Cell extremes [bp_cell_max_vol, 47 / bp_cell_min_vol, 48] in mV and [bp_max_cell_temp, 33 /
+#   bp_min_cell_temp, 34] in °C: 12 x the mean of a pack's max and min cell voltage equals its
+#   pack voltage to 0.03% (38,475 frames), and the temperatures follow the season (25-35 °C in
+#   October, 10-16 °C in December for a garage install).
+# Each 32/177 message carries ONE pack, tagged by slot (a single MQTT frame often batches several
+# of them; see _decode_envelopes), so bank figures accumulate per slot: voltage AVERAGES, current
+# and lifetime energy SUM, cycles and the cell maxima take the highest pack and health and the
+# cell minima the lowest, packs = slot count.
 BATTERY_PACK_CMD = (32, 177)
 P_CMDFUNC, P_CMDID = "1.8", "1.9"  # header cmdFunc / cmdId in the flattened frame
 P_BP_SLOT = "1.1.5"  # 32/177: pack slot index
-P_BP_VOLTAGE = "1.1.45"  # 32/177: pack voltage, 10 mV/count -> V = /100
-P_BP_CURRENT = "1.1.43"  # 32/177: pack current, RAW (scale unsettled)
-BP_V_RAW_MIN, BP_V_RAW_MAX = 30_000.0, 60_000.0  # 300-600 V at /100; guard bad frames
+P_BP_VOLTAGE = "1.1.45"  # 32/177: bp_bat_vol, mV
+P_BP_CURRENT = "1.1.44"  # 32/177: bp_bat_cur, mA, + = charging
+BP_V_RAW_MIN, BP_V_RAW_MAX = 30_000.0, 60_000.0  # 30-60 V in mV; guard bad frames
+# Per-pack values that roll up into one bank figure: state key -> (path, bank key, rollup).
+BP_ROLLUP_FIELDS: dict[str, tuple[str, str, str]] = {
+    "chg_wh": ("1.1.27", "bp_accu_chg_energy", "sum"),  # bp_accu_chg_energy, Wh
+    "dsg_wh": ("1.1.28", "bp_accu_dsg_energy", "sum"),  # bp_accu_dsg_energy, Wh
+    "cycles": ("1.1.22", "bp_cycles", "max"),  # bp_cycles
+    "soh": ("1.1.19", "bp_soh", "min"),  # bp_soh, %
+    "cycle_soh": ("1.1.20", "bp_cycle_soh", "min"),  # bp_cycle_soh, %
+    "cell_v_max": ("1.1.47", "bp_cell_max_vol", "max"),  # bp_cell_max_vol, mV
+    "cell_v_min": ("1.1.48", "bp_cell_min_vol", "min"),  # bp_cell_min_vol, mV
+    "cell_t_max": ("1.1.33", "bp_max_cell_temp", "max"),  # bp_max_cell_temp, °C
+    "cell_t_min": ("1.1.34", "bp_min_cell_temp", "min"),  # bp_min_cell_temp, °C
+}
+# Bank-level battery figures the inverter itself publishes on 254/21 (u32 varints, names from the
+# app's dev_apl_comm.proto). Stored energy equals the sum of the packs' own remaining energy
+# [bp_remain_energy, 29] exactly (43,006 Wh = 43,006 Wh on 12-15); the online count is what the
+# lifetime-energy sums wait for (see _decode_battery_pack).
+F_BATT_STORE_ENERGY = 1682  # cms_batt_store_energy, Wh
+F_BATT_FULL_ENERGY = 462  # cms_batt_full_energy, Wh
+F_BP_ONLINE_CNT = 1472  # cms_bp_online_cnt
+# Charge/discharge remaining time in minutes (cms_chg_rem_time / cms_dsg_rem_time, 254/21 fields
+# 269/268, decoded by the Delta Pro 3 parent). Each is an estimate only while the battery is
+# actually doing that — cms_chg_dsg_state (282): 0 idle, 1 discharging, 2 charging. Otherwise it
+# carries a leftover (137,153 min to empty while charging; 571 min to full while idle at 100%),
+# so the one that does not apply reads 0. On 12-15 the charge estimate ran ~25% above a straight
+# line from stored to full energy, as a charge that tapers near full would.
+CHG_DSG_DISCHARGING, CHG_DSG_CHARGING = 1, 2
 
 # --- Status frame (254/22): grid metering, DC-bus, fault register ------------
 # These ride cmdFunc=254 cmdId=22 (the status frame), NOT the 254/21 telemetry burst that
@@ -233,15 +288,32 @@ MPPT_STATUS_RAW_FIELDS: dict[str, int] = {
     "mppt_warning": 1528,  # dt_mppt_gen_warning
     "mppt_iso_check_done": 1534,  # dt_mppt_iso_finish_flg
 }
-# Live grid-side metering block — HR61 fields 964..967 (254 status frame). Confirmed
-# 2026-09-16 across two off-grid/on-grid cycles: they carry real signed values while grid-tied
-# and collapse to ~0 (±5) when islanded — UNLIKE the cached 643-646 block on the inverter,
-# which is a stale quota echo (byte-identical across a whole cycle) and does NOT track grid
-# state. Unit UNCONFIRMED: signed, hundreds-range,
-# a 2x2-looking group (on-grid ~ 112 / -415 / 296 / 647; likely per-leg P/Q). They ride a
-# separate frame from 643-646 so no cross-correlation was possible — kept raw as diagnostics
-# until EcoFlow's register map or more capture pins the unit; do NOT stamp V/A/W yet.
-GRID_METER_FIELDS: tuple[int, ...] = (964, 965, 966, 967)
+# Live grid-side metering — HR61 fields 964..967 (254 status frame), per-leg reactive and
+# apparent power. They carry real values while grid-tied and collapse to ~0 (±5) when islanded
+# (two off-grid/on-grid cycles, 2026-09-16). Apparent power (966/967) equals the leg's voltage
+# (956/957) times its CT current (1485/1486, mA) to a median 0.6% over 23,088 readings. Reactive
+# power (964/965) fits W² + var² = VA² to ~3% while the leg carries over 1 kW; near zero grid
+# flow VA runs well above it (current distortion and CT noise count in VA), so it is consistent
+# rather than independently proven. Keys keep their field numbers so the entities' history
+# survives the naming.
+GRID_METER_FIELDS: dict[int, tuple[str, str, str]] = {
+    964: ("Grid L1 Reactive Power", SensorDeviceClass.REACTIVE_POWER, UnitOfReactivePower.VOLT_AMPERE_REACTIVE),
+    965: ("Grid L2 Reactive Power", SensorDeviceClass.REACTIVE_POWER, UnitOfReactivePower.VOLT_AMPERE_REACTIVE),
+    966: ("Grid L1 Apparent Power", SensorDeviceClass.APPARENT_POWER, UnitOfApparentPower.VOLT_AMPERE),
+    967: ("Grid L2 Apparent Power", SensorDeviceClass.APPARENT_POWER, UnitOfApparentPower.VOLT_AMPERE),
+}
+# Circuit on/off — sub-field 1 of each circuit's metadata message (the NAME_FIELDS blocks that
+# also carry its label and 240 V partner): 1 = breaker closed. The panel leaves out zero values,
+# so a metadata message without it is an open circuit. On 12-15 exactly the circuits the owner
+# labelled unused or retired read 0 (both legs of a retired 240 V circuit, and four "Unused/no
+# breaker" slots), every circuit in use read 1, and no circuit reading 0 drew any power.
+CIRCUIT_ON_SUBFIELD = 1
+# Grid leg current in mA (ct1_current / ct2_current, HR61 254/21 fields 1485/1486) — the
+# precision the inherited whole-amp pair (958/959) rounds away. Confirmed by apparent power:
+# 966/967 = 956/957 x 1485/1486 to a median 0.6%. About 1 panel frame in 30 carries 958/959
+# without these, so the leg current is read from these alone rather than from both.
+F_CT_CURRENT = {"shp_grid_l1_amp": 1485, "shp_grid_l2_amp": 1486}
+CT_UNUSED = 0xFFFFFF  # "no CT" value; the inverter carries it on these field numbers
 
 
 def _flat_num(flat: dict[str, Any], field: int) -> int | float | None:
@@ -327,6 +399,10 @@ class _EnvelopeHealth:
             )
 
 
+class NamedCircuitOn(_CircuitNamed, MiscBinarySensorEntity):
+    """Per-circuit on/off, named from the panel's own circuit label like the circuit sensors."""
+
+
 class OceanPanel(SmartHomePanel3):
     """OCEAN Smart Panel (HR61…, private / app API). Read-only.
 
@@ -369,23 +445,49 @@ class OceanPanel(SmartHomePanel3):
             InWattsSensorEntity(client, self, "ocean_grid_import_pwr", "Grid Import Power").with_energy(),
             OutWattsSensorEntity(client, self, "ocean_grid_export_pwr", "Grid Export Power").with_energy(),
         ] + [
-            # Live grid-side metering (254 fields 964..967): confirmed to track grid-tied vs
-            # islanded, kept raw pending unit ID — see GRID_METER_FIELDS note. Diagnostic.
-            MiscSensorEntity(client, self, f"grid_meter_{f}", f"Grid Meter {f}", enabled=False, diagnostic=True).with_icon("mdi:transmission-tower")
-            for f in GRID_METER_FIELDS
+            # Per-leg reactive / apparent power (254 fields 964..967) — see GRID_METER_FIELDS.
+            MiscSensorEntity(client, self, f"grid_meter_{f}", title, enabled=False, diagnostic=True)
+            .with_device_class(device_class)
+            .with_unit_of_measurement(unit)
+            .with_state_class(SensorStateClass.MEASUREMENT)
+            .with_icon("mdi:transmission-tower")
+            for f, (title, device_class, unit) in GRID_METER_FIELDS.items()
         ]
 
     @override
-    def _decode_flows(self, fields: FieldMap, result: dict[str, Any]) -> None:
-        """Split the signed grid flow into import and export halves.
+    def binary_sensors(self, client: EcoflowApiClient) -> list[BinarySensorEntity]:
+        # Per-circuit on/off — see CIRCUIT_ON_SUBFIELD. Secondary per-circuit detail, so
+        # disabled by default like the per-circuit voltage and current.
+        return super().binary_sensors(client) + [
+            NamedCircuitOn(client, self, f"ch_{n}_on", f"Circuit {n} On", False, diagnostic=True).for_circuit(n, "On")
+            for n in range(1, self.CIRCUITS + 1)
+        ]
 
-        Each half is never negative, so its integral only ever grows — what HA's
+    @override
+    def _decode_metadata(self, fields: FieldMap, result: dict[str, Any]) -> None:
+        """Add each circuit's on/off state to the inherited label and partner decode."""
+        super()._decode_metadata(fields, result)
+        for n, field_no in enumerate(self.NAME_FIELDS, 1):
+            entry = _first(fields, field_no, WIRE_LEN)
+            if entry is not None:
+                result[f"ch_{n}_on"] = _first(_parse_fields(entry), CIRCUIT_ON_SUBFIELD, WIRE_VARINT) == 1
+
+    @override
+    def _decode_flows(self, fields: FieldMap, result: dict[str, Any]) -> None:
+        """Split the signed grid flow into import and export halves, and read the leg currents.
+
+        The leg currents come from the panel's mA CT fields — see F_CT_CURRENT. Each half is never negative, so its integral only ever grows — what HA's
         Energy dashboard expects for grid consumption and return. The single net
         integral the SHP3 keeps for Grid Power would instead dip on every export:
         HA logs the total_increasing sensor as "not strictly increasing", and a
         dashboard built on it counts import minus export as import.
         """
         super()._decode_flows(fields, result)
+        for key, fnum in F_CT_CURRENT.items():
+            result.pop(key, None)  # the inherited whole-amp reading; see F_CT_CURRENT
+            v = _first(fields, fnum, WIRE_VARINT)
+            if v is not None and v < CT_UNUSED:
+                result[key] = round(v / 1000, 2)
         # Present only on frames that carry the flow group; otherwise both halves
         # keep their last value, exactly like Grid Power itself.
         grid = result.get("shp_grid_pwr")
@@ -442,6 +544,10 @@ class OceanProInverter(DeltaPro3):
         # Per-slot latest pack readings, keyed by slot index. Each 32/177 frame carries
         # one pack; the bank rollup reads across all slots seen so far.
         self._bp_slots: dict[int, dict[str, float]] = {}
+        # Packs the inverter reports online (254/21) and its last charge/discharge state; see
+        # _decode_battery_pack and _decode_remaining_time.
+        self._bp_online: int | None = None
+        self._chg_dsg_state: int | None = None
         self._health = _EnvelopeHealth("OceanProInverter")
 
     @override
@@ -460,11 +566,25 @@ class OceanProInverter(DeltaPro3):
             WattsSensorEntity(client, self, "ocean_grid_pwr", "Grid Power").with_icon("mdi:transmission-tower"),
             # Operating mode is NOT read here: the inverter stream carries no reliable copy
             # (field 1470 is a stale default). It is the panel's Operating Mode sensor.
-            # Battery pack bank telemetry (32/177 stream). Voltage is a real measurement;
-            # pack count is a real count; current is raw (scale unsettled — see module note).
-            CentivoltSensorEntity(client, self, "bp_voltage_raw", "Battery Pack Voltage", enabled=False, diagnostic=True).with_icon("mdi:home-battery"),
+            # Battery pack bank telemetry (32/177 stream) — see the battery pack note. The keys
+            # keep their old "_raw" names so existing entities carry over.
+            MilliVoltSensorEntity(client, self, "bp_voltage_raw", "Battery Pack Voltage", enabled=False, diagnostic=True).with_icon("mdi:home-battery"),
             MiscSensorEntity(client, self, "bp_packs", "Battery Packs Online", enabled=False, diagnostic=True).with_icon("mdi:battery-sync"),
-            MiscSensorEntity(client, self, "bp_current_raw", "Battery Pack Current (raw)", enabled=False, diagnostic=True).with_icon("mdi:current-dc"),
+            MilliampSensorEntity(client, self, "bp_current_raw", "Battery Pack Current", enabled=False, diagnostic=True),
+            # Lifetime energy from the packs' own counters, for the Energy dashboard's battery.
+            InEnergySensorEntity(client, self, "bp_accu_chg_energy", "Total Charge Energy").with_icon("mdi:battery-arrow-up"),
+            OutEnergySensorEntity(client, self, "bp_accu_dsg_energy", "Total Discharge Energy").with_icon("mdi:battery-arrow-down"),
+            EnergyStorageSensorEntity(client, self, "cms_batt_store_energy", "Stored Energy").with_icon("mdi:home-battery"),
+            EnergyStorageSensorEntity(client, self, "cms_batt_full_energy", "Full Energy", enabled=False, diagnostic=True).with_icon("mdi:home-battery-outline"),
+            CyclesSensorEntity(client, self, "bp_cycles", const.CYCLES),
+            StateOfHealthSensorEntity(client, self, "bp_soh", const.SOH).with_icon("mdi:battery-heart-variant"),
+            StateOfHealthSensorEntity(client, self, "bp_cycle_soh", "Cycle State of Health", enabled=False, diagnostic=True).with_icon("mdi:battery-heart-variant"),
+            MilliVoltSensorEntity(client, self, "bp_cell_max_vol", const.MAX_CELL_VOLT, enabled=False, diagnostic=True),
+            MilliVoltSensorEntity(client, self, "bp_cell_min_vol", const.MIN_CELL_VOLT, enabled=False, diagnostic=True),
+            TempSensorEntity(client, self, "bp_max_cell_temp", const.MAX_CELL_TEMP, enabled=False, diagnostic=True),
+            TempSensorEntity(client, self, "bp_min_cell_temp", const.MIN_CELL_TEMP, enabled=False, diagnostic=True),
+            RemainSensorEntity(client, self, "cms_chg_rem_time", const.CHARGE_REMAINING_TIME),
+            RemainSensorEntity(client, self, "cms_dsg_rem_time", const.DISCHARGE_REMAINING_TIME),
             # Battery power, the inverter's own figure (254/21 field 518, signed:
             # + charge / - discharge). See F_BATT_PWR.
             WattsSensorEntity(client, self, "ocean_batt_pwr", "Battery Power").with_icon("mdi:home-battery"),
@@ -635,6 +755,8 @@ class OceanProInverter(DeltaPro3):
                 self._decode_pcs_legs(fields, result)
                 self._decode_dev_temps(fields, result)
                 self._decode_battery_power(fields, result)
+                self._decode_battery_bank(fields, result)
+                self._decode_remaining_time(result)
         except Exception as e:  # reverse-engineered payload; never break the base decode
             _LOGGER.debug("Ocean Pro inverter field parse skipped: %s", e)
         return result
@@ -694,6 +816,29 @@ class OceanProInverter(DeltaPro3):
         if v is not None and abs(v) <= BATT_P_MAX:
             result["ocean_batt_pwr"] = round(v, 2)
 
+    def _decode_battery_bank(self, fields: FieldMap, result: dict[str, Any]) -> None:
+        """Bank stored / full energy and the online pack count — see F_BATT_STORE_ENERGY."""
+        for key, fnum in (("cms_batt_store_energy", F_BATT_STORE_ENERGY), ("cms_batt_full_energy", F_BATT_FULL_ENERGY)):
+            v = _first(fields, fnum, WIRE_VARINT)
+            if v is not None:
+                result[key] = v
+        online = _first(fields, F_BP_ONLINE_CNT, WIRE_VARINT)
+        if online is not None:
+            self._bp_online = online
+
+    def _decode_remaining_time(self, result: dict[str, Any]) -> None:
+        """Zero whichever remaining time does not apply — see CHG_DSG_DISCHARGING."""
+        state = result.get("cms_chg_dsg_state")
+        if state is not None:
+            self._chg_dsg_state = int(state)
+            # On a state change the other estimate may not come again soon; clear it now.
+            result.setdefault("cms_chg_rem_time", 0)
+            result.setdefault("cms_dsg_rem_time", 0)
+        if self._chg_dsg_state != CHG_DSG_CHARGING and "cms_chg_rem_time" in result:
+            result["cms_chg_rem_time"] = 0
+        if self._chg_dsg_state != CHG_DSG_DISCHARGING and "cms_dsg_rem_time" in result:
+            result["cms_dsg_rem_time"] = 0
+
     def _decode_battery_pack(self, flat: dict[str, Any], params: dict[str, Any]) -> bool:
         """Bank rollup from the per-pack 32/177 stream (one pack per message).
 
@@ -708,10 +853,14 @@ class OceanProInverter(DeltaPro3):
 
         volt = flat.get(P_BP_VOLTAGE)
         if isinstance(volt, (int, float)) and BP_V_RAW_MIN <= volt <= BP_V_RAW_MAX:
-            pack["v"] = float(volt)  # raw counts; CentivoltSensor renders /100 = V
+            pack["v"] = float(volt)  # mV
         amp = flat.get(P_BP_CURRENT)
         if isinstance(amp, (int, float)):
-            pack["a"] = float(amp)  # raw; scale unsettled
+            pack["a"] = float(amp)  # mA
+        for state_key, (path, _bank_key, _rollup) in BP_ROLLUP_FIELDS.items():
+            v = flat.get(path)
+            if isinstance(v, (int, float)):
+                pack[state_key] = float(v)
 
         # Recompute the whole bank from scratch each frame rather than
         # incrementally: N is tiny (a handful of packs) and this is not a hot
@@ -723,6 +872,17 @@ class OceanProInverter(DeltaPro3):
         if amps:
             params["bp_current_raw"] = round(sum(amps), 1)
         params["bp_packs"] = len(self._bp_slots)
+        # Bank figures wait until every pack the inverter reports online has been heard from, or
+        # the first minute after a restart would sum one or two packs and the lifetime totals would
+        # then jump by the missing packs' whole history. After that, a pack that drops out (the
+        # online count read 3 during the 10-29 firmware update) keeps its last values in the sum,
+        # so the totals never step down and back up — which the Energy dashboard would count.
+        reporting = [p for p in self._bp_slots.values() if all(k in p for k in BP_ROLLUP_FIELDS)]
+        if self._bp_online and len(reporting) == len(self._bp_slots) >= self._bp_online:
+            for state_key, (_path, bank_key, rollup) in BP_ROLLUP_FIELDS.items():
+                values = [p[state_key] for p in reporting]
+                v = sum(values) if rollup == "sum" else max(values) if rollup == "max" else min(values)
+                params[bank_key] = int(v) if v.is_integer() else round(v, 2)
         return True
 
 
