@@ -23,15 +23,16 @@ import logging
 import struct
 import time
 from collections.abc import Callable, Iterator
-from decimal import Decimal
 from typing import Any, override
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.select import SelectEntity
-from homeassistant.components.sensor import RestoreSensor, SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import UnitOfApparentPower, UnitOfReactivePower
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 
 from custom_components.ecoflow_cloud.api import EcoflowApiClient
 from custom_components.ecoflow_cloud.binary_sensor import MiscBinarySensorEntity
@@ -49,13 +50,14 @@ from custom_components.ecoflow_cloud.devices.internal.smart_home_panel_3 import 
 from custom_components.ecoflow_cloud.sensor import (
     AmpSensorEntity,
     CyclesSensorEntity,
-    EnergySensorEntity,
     EnergyStorageSensorEntity,
     FrequencySensorEntity,
+    InEnergySensorEntity,
     InWattsSensorEntity,
     MilliampSensorEntity,
     MilliVoltSensorEntity,
     MiscSensorEntity,
+    OutEnergySensorEntity,
     OutWattsSensorEntity,
     QuotaScheduledStatusSensorEntity,
     QuotaStatusSensorEntity,
@@ -193,7 +195,12 @@ BP_ROLLUP_FIELDS: dict[str, tuple[int, Callable[[list[float]], float]]] = {
     "bp_max_cell_temp": (33, max),  # °C
     "bp_min_cell_temp": (34, min),  # °C
 }
-BP_COUNTERS = ("bp_accu_chg_energy", "bp_accu_dsg_energy")  # what the bank figures wait for
+# The lifetime counters. Per slot they are kept as a running total plus the pack's last reading
+# (see _count) and saved across restarts, so a pack that is offline when HA starts stays in the
+# bank sum and a replaced pack does not restart it.
+BP_COUNTERS = ("bp_accu_chg_energy", "bp_accu_dsg_energy")
+BP_COUNTER_STATE = frozenset(BP_COUNTERS + tuple(f"{k}_last" for k in BP_COUNTERS))
+PACK_SAVE_DELAY_S = 60
 # Bank-level battery figures the inverter itself publishes on 254/21 (u32 varints, names from the
 # app's dev_apl_comm.proto). Stored energy equals the sum of the packs' own remaining energy
 # [bp_remain_energy, 29] exactly (43,006 Wh = 43,006 Wh on 12-15); the online count is what the
@@ -400,36 +407,6 @@ class NamedCircuitOn(_CircuitNamed, MiscBinarySensorEntity):
     """Per-circuit on/off, named from the panel's own circuit label like the circuit sensors."""
 
 
-class PackLifetimeEnergySensorEntity(EnergySensorEntity, RestoreSensor):
-    """A bank lifetime energy total that restores its last state and never publishes below it.
-
-    A pack offline when HA starts drops out of the sum (_decode_battery_pack holds a dropped pack
-    only within a session). HA reads a total_increasing sensor that falls as a meter reset and
-    would count the pack's history again when it returns; the floor holds the total flat instead.
-
-    A replaced pack (a new, lower counter in the same slot) likewise holds the total flat until
-    the bank's sum passes the old one. That under-counts for a while instead of counting the
-    rest of the bank's history as new energy.
-    """
-
-    _floor = 0
-
-    @override
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
-        last = await self.async_get_last_sensor_data()
-        value = last.native_value if last is not None else None
-        if isinstance(value, (int, float, Decimal)):
-            self._floor = int(value)
-
-    @override
-    def _update_value(self, val: Any) -> bool:
-        if (ival := int(val)) < self._floor:
-            return False
-        self._floor = ival
-        return super()._update_value(val)
-
-
 class OceanPanel(SmartHomePanel3):
     """OCEAN Smart Panel (HR61…, private / app API). Read-only.
 
@@ -565,13 +542,31 @@ class OceanProInverter(DeltaPro3):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         # Per-slot latest pack readings, keyed by slot index. Each 32/177 frame carries
-        # one pack; the bank rollup reads across all slots seen so far.
+        # one pack; the bank rollup reads across all slots seen so far. The lifetime counters
+        # in it are restored from _pack_store; _bp_heard is the slots heard since startup.
         self._bp_slots: dict[int, dict[str, float]] = {}
+        self._bp_heard: set[int] = set()
+        self._save_pending = False
         # Packs the inverter reports online (254/21) and its last charge/discharge state; see
         # _decode_battery_pack and _decode_remaining_time.
         self._bp_online: int | None = None
         self._chg_dsg_state: int | None = None
         self._health = _EnvelopeHealth("OceanProInverter")
+
+    @override
+    def configure(self, hass: HomeAssistant) -> None:
+        super().configure(hass)
+        self._hass = hass
+        self._pack_store: Store[dict[str, dict[str, float]]] = Store(
+            hass, 1, f"ecoflow_cloud.{self.device_info.sn}.pack_counters"
+        )
+
+    @override
+    async def async_restore_state(self) -> None:
+        await super().async_restore_state()
+        data = await self._pack_store.async_load()
+        if data:
+            self._bp_slots = {int(slot): dict(counters) for slot, counters in data.items()}
 
     @override
     def sensors(self, client: EcoflowApiClient) -> list[SensorEntity]:
@@ -595,8 +590,8 @@ class OceanProInverter(DeltaPro3):
             MiscSensorEntity(client, self, "bp_packs", "Battery Packs Online", enabled=False, diagnostic=True).with_icon("mdi:battery-sync"),
             MilliampSensorEntity(client, self, "bp_current_raw", "Battery Pack Current", enabled=False, diagnostic=True),
             # Lifetime energy from the packs' own counters, for the Energy dashboard's battery.
-            PackLifetimeEnergySensorEntity(client, self, "bp_accu_chg_energy", "Total Charge Energy").with_icon("mdi:battery-arrow-up"),
-            PackLifetimeEnergySensorEntity(client, self, "bp_accu_dsg_energy", "Total Discharge Energy").with_icon("mdi:battery-arrow-down"),
+            InEnergySensorEntity(client, self, "bp_accu_chg_energy", "Total Charge Energy").with_icon("mdi:battery-arrow-up"),
+            OutEnergySensorEntity(client, self, "bp_accu_dsg_energy", "Total Discharge Energy").with_icon("mdi:battery-arrow-down"),
             EnergyStorageSensorEntity(client, self, "cms_batt_store_energy", "Stored Energy").with_icon("mdi:home-battery"),
             EnergyStorageSensorEntity(client, self, "cms_batt_full_energy", "Full Energy", enabled=False, diagnostic=True).with_icon("mdi:home-battery-outline"),
             CyclesSensorEntity(client, self, "bp_cycles", const.CYCLES),
@@ -880,10 +875,18 @@ class OceanProInverter(DeltaPro3):
         amp = _flat_num(flat, F_BP_CURRENT)
         if amp is not None:
             pack["a"] = amp  # mA
+        counted = False
         for bank_key, (field, _rollup) in BP_ROLLUP_FIELDS.items():
             v = _flat_num(flat, field)
-            if v is not None:
+            if v is None:
+                continue
+            if bank_key in BP_COUNTERS:
+                counted |= _count(pack, bank_key, v)
+            else:
                 pack[bank_key] = v
+        self._bp_heard.add(slot)
+        if counted:
+            self._save_counters()
 
         # Recompute the whole bank from scratch each frame rather than
         # incrementally: N is tiny (a handful of packs) and this is not a hot
@@ -894,27 +897,63 @@ class OceanProInverter(DeltaPro3):
         amps = [p["a"] for p in self._bp_slots.values() if "a" in p]
         if amps:
             params["bp_current_raw"] = round(sum(amps), 1)
-        params["bp_packs"] = len(self._bp_slots)
-        # Bank figures wait until every pack the inverter reports online has sent its lifetime
-        # counters, or the first minute after a restart would sum one or two packs and the lifetime
-        # totals would then jump by the missing packs' whole history. After that, a pack that drops
-        # out (the online count read 3 during the 10-29 firmware update) keeps its last values in
-        # the sum, so the totals never step down and back up — which the Energy dashboard would
-        # count. A pack already offline at restart is PackLifetimeEnergySensorEntity's job.
-        # Only the two counters gate: protobuf leaves zero-valued fields out of a frame, so a field
-        # such as cycles on a new pack may never arrive, and waiting on it would hold back every
-        # bank figure. Such a field just drops out of its max / min.
-        packs = list(self._bp_slots.values())
+        params["bp_packs"] = len(self._bp_heard)
+        # Bank figures wait until every pack the inverter reports online has been heard since
+        # startup with both lifetime counters, or the first minute after a restart would roll up
+        # one or two packs. Only the counters gate: protobuf leaves zero-valued fields out of a
+        # frame, so a field such as cycles on a new pack may never arrive, and waiting on it would
+        # hold back every bank figure. Such a field just drops out of its max / min.
+        # The sums then run over every slot ever seen, including a pack that has dropped out (the
+        # online count read 3 during the 10-29 firmware update) or was offline at startup, held at
+        # its saved count, so the totals never step down: HA would read that as a meter reset.
+        heard = [self._bp_slots[s] for s in self._bp_heard]
         if (
             self._bp_online
-            and len(packs) >= self._bp_online
-            and all(k in p for p in packs for k in BP_COUNTERS)
+            and len(heard) >= self._bp_online
+            and all(k in p for p in heard for k in BP_COUNTERS)
         ):
+            packs = list(self._bp_slots.values())
             for bank_key, (_field, rollup) in BP_ROLLUP_FIELDS.items():
                 values = [p[bank_key] for p in packs if bank_key in p]
                 if values:
                     _store_raw(params, bank_key, rollup(values))
         return True
+
+    def _save_counters(self) -> None:
+        """Save the per-slot counters within PACK_SAVE_DELAY_S, from the MQTT client thread.
+
+        Store.async_delay_save restarts its timer on every call, and the counters move on nearly
+        every pack frame, so one pending save is scheduled at a time; _counter_data clears it.
+        """
+        if self._save_pending:
+            return
+        self._save_pending = True
+        self._hass.loop.call_soon_threadsafe(self._pack_store.async_delay_save, self._counter_data, PACK_SAVE_DELAY_S)
+
+    def _counter_data(self) -> dict[str, dict[str, float]]:
+        self._save_pending = False
+        # dict() snapshots each slot: the decode thread may be writing to it.
+        return {
+            str(slot): {k: v for k, v in dict(pack).items() if k in BP_COUNTER_STATE}
+            for slot, pack in list(self._bp_slots.items())
+        }
+
+
+def _count(pack: dict[str, float], key: str, raw: float) -> bool:
+    """Advance a slot's lifetime total by its pack's counter; True if the counter moved.
+
+    The total starts at the pack's own lifetime count and then adds each increase. A counter
+    that goes down is a different pack in that slot (a replacement starts from its own count),
+    so the total keeps its value and counts on from the new pack's reading; the bank total
+    never steps down, and the old pack's history is not counted again.
+    """
+    last = pack.get(f"{key}_last")
+    if last is None:
+        pack[key] = raw
+    elif raw > last:
+        pack[key] += raw - last
+    pack[f"{key}_last"] = raw
+    return raw != last
 
 
 # --- Protobuf full-path decoder, copied verbatim from the collector's protodump ---------
