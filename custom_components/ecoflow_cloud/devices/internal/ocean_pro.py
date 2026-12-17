@@ -23,12 +23,13 @@ import logging
 import struct
 import time
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import Any, override
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.select import SelectEntity
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.components.sensor import RestoreSensor, SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import UnitOfApparentPower, UnitOfReactivePower
 
@@ -49,14 +50,13 @@ from custom_components.ecoflow_cloud.devices.internal.smart_home_panel_3 import 
 from custom_components.ecoflow_cloud.sensor import (
     AmpSensorEntity,
     CyclesSensorEntity,
+    EnergySensorEntity,
     EnergyStorageSensorEntity,
     FrequencySensorEntity,
-    InEnergySensorEntity,
     InWattsSensorEntity,
     MilliampSensorEntity,
     MilliVoltSensorEntity,
     MiscSensorEntity,
-    OutEnergySensorEntity,
     OutWattsSensorEntity,
     QuotaScheduledStatusSensorEntity,
     QuotaStatusSensorEntity,
@@ -403,6 +403,40 @@ class NamedCircuitOn(_CircuitNamed, MiscBinarySensorEntity):
     """Per-circuit on/off, named from the panel's own circuit label like the circuit sensors."""
 
 
+class PackLifetimeEnergySensorEntity(EnergySensorEntity, RestoreSensor):
+    """A bank lifetime energy total that never publishes below its last value, across restarts.
+
+    The total is the sum of every pack's own lifetime counter (see _decode_battery_pack). Within
+    a session a pack that drops out is held at its last value, but that memory is lost on
+    restart: if a pack is offline when HA starts, the inverter reports one pack fewer online and
+    the sum of the others is published, a step down by the missing pack's whole history. HA
+    reads a total_increasing sensor that falls as a meter reset, so it would count the next
+    value as new energy, and again when the pack returns. Restoring the last state and refusing
+    anything below it holds the total flat until the pack is back.
+
+    A replaced pack (a new, lower counter in the same slot) likewise holds the total flat until
+    the bank's sum passes the old one. That under-counts for a while instead of counting the
+    rest of the bank's history as new energy.
+    """
+
+    _floor = 0
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_sensor_data()
+        value = last.native_value if last is not None else None
+        if isinstance(value, (int, float, Decimal)):
+            self._floor = int(value)
+
+    @override
+    def _update_value(self, val: Any) -> bool:
+        if int(val) < self._floor:
+            return False
+        self._floor = int(val)
+        return super()._update_value(val)
+
+
 class OceanPanel(SmartHomePanel3):
     """OCEAN Smart Panel (HR61…, private / app API). Read-only.
 
@@ -459,7 +493,7 @@ class OceanPanel(SmartHomePanel3):
         # Per-circuit on/off — see CIRCUIT_ON_SUBFIELD. Secondary per-circuit detail, so
         # disabled by default like the per-circuit voltage and current.
         return super().binary_sensors(client) + [
-            NamedCircuitOn(client, self, f"ch_{n}_on", f"Circuit {n} On", False, diagnostic=True).for_circuit(n, "On")
+            NamedCircuitOn(client, self, f"ch_{n}_on", f"Circuit {n} On", enabled=False, diagnostic=True).for_circuit(n, "On")
             for n in range(1, self.CIRCUITS + 1)
         ]
 
@@ -476,11 +510,13 @@ class OceanPanel(SmartHomePanel3):
     def _decode_flows(self, fields: FieldMap, result: dict[str, Any]) -> None:
         """Split the signed grid flow into import and export halves, and read the leg currents.
 
-        The leg currents come from the panel's mA CT fields — see F_CT_CURRENT. Each half is never negative, so its integral only ever grows — what HA's
+        Each half is never negative, so its integral only ever grows — what HA's
         Energy dashboard expects for grid consumption and return. The single net
         integral the SHP3 keeps for Grid Power would instead dip on every export:
         HA logs the total_increasing sensor as "not strictly increasing", and a
         dashboard built on it counts import minus export as import.
+
+        The leg currents come from the panel's mA CT fields — see F_CT_CURRENT.
         """
         super()._decode_flows(fields, result)
         for key, fnum in F_CT_CURRENT.items():
@@ -572,8 +608,8 @@ class OceanProInverter(DeltaPro3):
             MiscSensorEntity(client, self, "bp_packs", "Battery Packs Online", enabled=False, diagnostic=True).with_icon("mdi:battery-sync"),
             MilliampSensorEntity(client, self, "bp_current_raw", "Battery Pack Current", enabled=False, diagnostic=True),
             # Lifetime energy from the packs' own counters, for the Energy dashboard's battery.
-            InEnergySensorEntity(client, self, "bp_accu_chg_energy", "Total Charge Energy").with_icon("mdi:battery-arrow-up"),
-            OutEnergySensorEntity(client, self, "bp_accu_dsg_energy", "Total Discharge Energy").with_icon("mdi:battery-arrow-down"),
+            PackLifetimeEnergySensorEntity(client, self, "bp_accu_chg_energy", "Total Charge Energy").with_icon("mdi:battery-arrow-up"),
+            PackLifetimeEnergySensorEntity(client, self, "bp_accu_dsg_energy", "Total Discharge Energy").with_icon("mdi:battery-arrow-down"),
             EnergyStorageSensorEntity(client, self, "cms_batt_store_energy", "Stored Energy").with_icon("mdi:home-battery"),
             EnergyStorageSensorEntity(client, self, "cms_batt_full_energy", "Full Energy", enabled=False, diagnostic=True).with_icon("mdi:home-battery-outline"),
             CyclesSensorEntity(client, self, "bp_cycles", const.CYCLES),
@@ -831,13 +867,13 @@ class OceanProInverter(DeltaPro3):
         state = result.get("cms_chg_dsg_state")
         if state is not None:
             self._chg_dsg_state = int(state)
-            # On a state change the other estimate may not come again soon; clear it now.
-            result.setdefault("cms_chg_rem_time", 0)
-            result.setdefault("cms_dsg_rem_time", 0)
-        if self._chg_dsg_state != CHG_DSG_CHARGING and "cms_chg_rem_time" in result:
-            result["cms_chg_rem_time"] = 0
-        if self._chg_dsg_state != CHG_DSG_DISCHARGING and "cms_dsg_rem_time" in result:
-            result["cms_dsg_rem_time"] = 0
+        for key, active in (("cms_chg_rem_time", CHG_DSG_CHARGING), ("cms_dsg_rem_time", CHG_DSG_DISCHARGING)):
+            # A frame with the state clears the estimate that no longer applies even when the
+            # estimate itself is absent: it is sent only when it changes, so it may not come
+            # again soon. The estimate that does apply is left alone until its own field
+            # arrives; zeroing it here made it blink to 0 on every state frame.
+            if self._chg_dsg_state != active and (state is not None or key in result):
+                result[key] = 0
 
     def _decode_battery_pack(self, flat: dict[str, Any], params: dict[str, Any]) -> bool:
         """Bank rollup from the per-pack 32/177 stream (one pack per message).
@@ -872,15 +908,21 @@ class OceanProInverter(DeltaPro3):
         if amps:
             params["bp_current_raw"] = round(sum(amps), 1)
         params["bp_packs"] = len(self._bp_slots)
-        # Bank figures wait until every pack the inverter reports online has been heard from, or
-        # the first minute after a restart would sum one or two packs and the lifetime totals would
-        # then jump by the missing packs' whole history. After that, a pack that drops out (the
-        # online count read 3 during the 10-29 firmware update) keeps its last values in the sum,
-        # so the totals never step down and back up — which the Energy dashboard would count.
-        reporting = [p for p in self._bp_slots.values() if all(k in p for k in BP_ROLLUP_FIELDS)]
+        # Bank figures wait until every pack the inverter reports online has sent its lifetime
+        # counters, or the first minute after a restart would sum one or two packs and the lifetime
+        # totals would then jump by the missing packs' whole history. After that, a pack that drops
+        # out (the online count read 3 during the 10-29 firmware update) keeps its last values in
+        # the sum, so the totals never step down and back up — which the Energy dashboard would
+        # count. A pack already offline at restart is PackLifetimeEnergySensorEntity's job.
+        # Only the two counters gate: protobuf leaves zero-valued fields out of a frame, so a field
+        # such as cycles on a new pack may never arrive, and waiting on it would hold back every
+        # bank figure. Such a field drops out of its max / min; a sum still needs every pack.
+        reporting = [p for p in self._bp_slots.values() if "chg_wh" in p and "dsg_wh" in p]
         if self._bp_online and len(reporting) == len(self._bp_slots) >= self._bp_online:
             for state_key, (_path, bank_key, rollup) in BP_ROLLUP_FIELDS.items():
-                values = [p[state_key] for p in reporting]
+                values = [p[state_key] for p in reporting if state_key in p]
+                if not values or (rollup == "sum" and len(values) < len(reporting)):
+                    continue
                 v = sum(values) if rollup == "sum" else max(values) if rollup == "max" else min(values)
                 params[bank_key] = int(v) if v.is_integer() else round(v, 2)
         return True
