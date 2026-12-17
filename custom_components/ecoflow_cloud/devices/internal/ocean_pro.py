@@ -22,7 +22,7 @@ Both devices are read-only: sensors only, no control entities.
 import logging
 import struct
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from typing import Any, override
 
@@ -39,7 +39,6 @@ from custom_components.ecoflow_cloud.devices import const
 from custom_components.ecoflow_cloud.devices.internal.delta_pro_3 import DeltaPro3
 from custom_components.ecoflow_cloud.devices.internal.smart_home_panel_3 import (
     WIRE_F32,
-    WIRE_LEN,
     WIRE_VARINT,
     FieldMap,
     SmartHomePanel3,
@@ -140,14 +139,10 @@ PCS_P_MAX = 20_000.0  # per-leg magnitude ceiling; abs above this is reuse noise
 #
 # which held in 687 of the 696 captured frames carrying 517 (the rest read exactly 0 with
 # the battery idle). It is sent only when it changes, so an absent field means "unchanged",
-# and the sensor keeps its value. It replaces two earlier approaches:
-# - Summing the per-pack readings (cmdFunc=32 / cmdId=177): an earlier attempt read pack field
-#   44 as watts, so a night charge looked like ~122 kW per pack. Field 44 is the pack current in
-#   mA (122,574 mA = 122.6 A per pack at a 20 kW bank charge) — see the battery pack note below.
-# - Recomputing sum(pv1..pv8) + PCS here drifted from the inverter's figure: the string
-#   powers and field 517 are not always sampled together (up to ~1.2 kW apart under fast
-#   changes), daytime frames without string fields dropped solar entirely, and an idle
-#   battery showed conversion residue instead of 0.
+# and the sensor keeps its value. Recomputing sum(pv1..pv8) + PCS here instead drifted from
+# the inverter's figure: the string powers and field 517 are not always sampled together (up
+# to ~1.2 kW apart under fast changes), daytime frames without string fields dropped solar
+# entirely, and an idle battery showed conversion residue instead of 0.
 F_BATT_PWR = 518
 BATT_P_MAX = 30_000.0  # bank charge/discharge peaks ~21 kW; abs above this is reuse noise
 
@@ -182,33 +177,35 @@ BATT_P_MAX = 30_000.0  # bank charge/discharge peaks ~21 kW; abs above this is r
 BATTERY_PACK_CMD = (32, 177)
 P_CMDFUNC, P_CMDID = "1.8", "1.9"  # header cmdFunc / cmdId in the flattened frame
 P_BP_SLOT = "1.1.5"  # 32/177: pack slot index
-P_BP_VOLTAGE = "1.1.45"  # 32/177: bp_bat_vol, mV
-P_BP_CURRENT = "1.1.44"  # 32/177: bp_bat_cur, mA, + = charging
-BP_V_RAW_MIN, BP_V_RAW_MAX = 30_000.0, 60_000.0  # 30-60 V in mV; guard bad frames
-# Per-pack values that roll up into one bank figure: state key -> (path, bank key, rollup).
-BP_ROLLUP_FIELDS: dict[str, tuple[str, str, str]] = {
-    "chg_wh": ("1.1.27", "bp_accu_chg_energy", "sum"),  # bp_accu_chg_energy, Wh
-    "dsg_wh": ("1.1.28", "bp_accu_dsg_energy", "sum"),  # bp_accu_dsg_energy, Wh
-    "cycles": ("1.1.22", "bp_cycles", "max"),  # bp_cycles
-    "soh": ("1.1.19", "bp_soh", "min"),  # bp_soh, %
-    "cycle_soh": ("1.1.20", "bp_cycle_soh", "min"),  # bp_cycle_soh, %
-    "cell_v_max": ("1.1.47", "bp_cell_max_vol", "max"),  # bp_cell_max_vol, mV
-    "cell_v_min": ("1.1.48", "bp_cell_min_vol", "min"),  # bp_cell_min_vol, mV
-    "cell_t_max": ("1.1.33", "bp_max_cell_temp", "max"),  # bp_max_cell_temp, °C
-    "cell_t_min": ("1.1.34", "bp_min_cell_temp", "min"),  # bp_min_cell_temp, °C
+F_BP_VOLTAGE = 45  # 32/177: bp_bat_vol, mV
+F_BP_CURRENT = 44  # 32/177: bp_bat_cur, mA, + = charging
+BP_MV_MIN, BP_MV_MAX = 30_000, 60_000  # 30-60 V; guard bad frames
+# Per-pack values that roll up into one bank figure, keyed by the proto name:
+# bank key -> (32/177 field, rollup).
+BP_ROLLUP_FIELDS: dict[str, tuple[int, Callable[[list[float]], float]]] = {
+    "bp_accu_chg_energy": (27, sum),  # Wh
+    "bp_accu_dsg_energy": (28, sum),  # Wh
+    "bp_cycles": (22, max),
+    "bp_soh": (19, min),  # %
+    "bp_cycle_soh": (20, min),  # %
+    "bp_cell_max_vol": (47, max),  # mV
+    "bp_cell_min_vol": (48, min),  # mV
+    "bp_max_cell_temp": (33, max),  # °C
+    "bp_min_cell_temp": (34, min),  # °C
 }
+BP_COUNTERS = ("bp_accu_chg_energy", "bp_accu_dsg_energy")  # what the bank figures wait for
 # Bank-level battery figures the inverter itself publishes on 254/21 (u32 varints, names from the
 # app's dev_apl_comm.proto). Stored energy equals the sum of the packs' own remaining energy
 # [bp_remain_energy, 29] exactly (43,006 Wh = 43,006 Wh on 12-15); the online count is what the
 # lifetime-energy sums wait for (see _decode_battery_pack).
-F_BATT_STORE_ENERGY = 1682  # cms_batt_store_energy, Wh
-F_BATT_FULL_ENERGY = 462  # cms_batt_full_energy, Wh
+F_BATT_ENERGY = {"cms_batt_store_energy": 1682, "cms_batt_full_energy": 462}  # Wh
 F_BP_ONLINE_CNT = 1472  # cms_bp_online_cnt
 # Charge/discharge remaining time in minutes (cms_chg_rem_time / cms_dsg_rem_time, 254/21 fields
 # 269/268, decoded by the Delta Pro 3 parent). Each is an estimate only while the battery is
 # actually doing that — cms_chg_dsg_state (282): 0 idle, 1 discharging, 2 charging. Otherwise it
-# carries a leftover (137,153 min to empty while charging; 571 min to full while idle at 100%),
-# so the one that does not apply reads 0. On 12-15 the charge estimate ran ~25% above a straight
+# carries a leftover, so the one that does not apply reads 0. RemainSensorEntity already drops
+# values over 5000 min (137,153 min to empty seen while charging), but not a plausible one such
+# as 571 min to full while idle at 100%. On 12-15 the charge estimate ran ~25% above a straight
 # line from stored to full energy, as a charge that tapers near full would.
 CHG_DSG_DISCHARGING, CHG_DSG_CHARGING = 1, 2
 
@@ -309,8 +306,8 @@ GRID_METER_FIELDS: dict[int, tuple[str, str, str]] = {
 # breaker" slots), every circuit in use read 1, and no circuit reading 0 drew any power.
 CIRCUIT_ON_SUBFIELD = 1
 # Grid leg current in mA (ct1_current / ct2_current, HR61 254/21 fields 1485/1486) — the
-# precision the inherited whole-amp pair (958/959) rounds away. Confirmed by apparent power:
-# 966/967 = 956/957 x 1485/1486 to a median 0.6%. About 1 panel frame in 30 carries 958/959
+# precision the inherited whole-amp pair (958/959) rounds away. Confirmed by apparent power
+# (see GRID_METER_FIELDS). About 1 panel frame in 30 carries 958/959
 # without these, so the leg current is read from these alone rather than from both.
 F_CT_CURRENT = {"shp_grid_l1_amp": 1485, "shp_grid_l2_amp": 1486}
 CT_UNUSED = 0xFFFFFF  # "no CT" value; the inverter carries it on these field numbers
@@ -404,15 +401,11 @@ class NamedCircuitOn(_CircuitNamed, MiscBinarySensorEntity):
 
 
 class PackLifetimeEnergySensorEntity(EnergySensorEntity, RestoreSensor):
-    """A bank lifetime energy total that never publishes below its last value, across restarts.
+    """A bank lifetime energy total that restores its last state and never publishes below it.
 
-    The total is the sum of every pack's own lifetime counter (see _decode_battery_pack). Within
-    a session a pack that drops out is held at its last value, but that memory is lost on
-    restart: if a pack is offline when HA starts, the inverter reports one pack fewer online and
-    the sum of the others is published, a step down by the missing pack's whole history. HA
-    reads a total_increasing sensor that falls as a meter reset, so it would count the next
-    value as new energy, and again when the pack returns. Restoring the last state and refusing
-    anything below it holds the total flat until the pack is back.
+    A pack offline when HA starts drops out of the sum (_decode_battery_pack holds a dropped pack
+    only within a session). HA reads a total_increasing sensor that falls as a meter reset and
+    would count the pack's history again when it returns; the floor holds the total flat instead.
 
     A replaced pack (a new, lower counter in the same slot) likewise holds the total flat until
     the bank's sum passes the old one. That under-counts for a while instead of counting the
@@ -431,9 +424,9 @@ class PackLifetimeEnergySensorEntity(EnergySensorEntity, RestoreSensor):
 
     @override
     def _update_value(self, val: Any) -> bool:
-        if int(val) < self._floor:
+        if (ival := int(val)) < self._floor:
             return False
-        self._floor = int(val)
+        self._floor = ival
         return super()._update_value(val)
 
 
@@ -498,13 +491,9 @@ class OceanPanel(SmartHomePanel3):
         ]
 
     @override
-    def _decode_metadata(self, fields: FieldMap, result: dict[str, Any]) -> None:
-        """Add each circuit's on/off state to the inherited label and partner decode."""
-        super()._decode_metadata(fields, result)
-        for n, field_no in enumerate(self.NAME_FIELDS, 1):
-            entry = _first(fields, field_no, WIRE_LEN)
-            if entry is not None:
-                result[f"ch_{n}_on"] = _first(_parse_fields(entry), CIRCUIT_ON_SUBFIELD, WIRE_VARINT) == 1
+    def _decode_circuit_meta(self, n: int, meta: FieldMap, result: dict[str, Any]) -> None:
+        """Circuit n's on/off state, from the metadata message that carries its label."""
+        result[f"ch_{n}_on"] = _first(meta, CIRCUIT_ON_SUBFIELD, WIRE_VARINT) == 1
 
     @override
     def _decode_flows(self, fields: FieldMap, result: dict[str, Any]) -> None:
@@ -515,12 +504,10 @@ class OceanPanel(SmartHomePanel3):
         integral the SHP3 keeps for Grid Power would instead dip on every export:
         HA logs the total_increasing sensor as "not strictly increasing", and a
         dashboard built on it counts import minus export as import.
-
-        The leg currents come from the panel's mA CT fields — see F_CT_CURRENT.
         """
         super()._decode_flows(fields, result)
         for key, fnum in F_CT_CURRENT.items():
-            result.pop(key, None)  # the inherited whole-amp reading; see F_CT_CURRENT
+            result.pop(key, None)  # whole-amp reading replaced by the mA fields; see F_CT_CURRENT
             v = _first(fields, fnum, WIRE_VARINT)
             if v is not None and v < CT_UNUSED:
                 result[key] = round(v / 1000, 2)
@@ -614,7 +601,7 @@ class OceanProInverter(DeltaPro3):
             EnergyStorageSensorEntity(client, self, "cms_batt_full_energy", "Full Energy", enabled=False, diagnostic=True).with_icon("mdi:home-battery-outline"),
             CyclesSensorEntity(client, self, "bp_cycles", const.CYCLES),
             StateOfHealthSensorEntity(client, self, "bp_soh", const.SOH).with_icon("mdi:battery-heart-variant"),
-            StateOfHealthSensorEntity(client, self, "bp_cycle_soh", "Cycle State of Health", enabled=False, diagnostic=True).with_icon("mdi:battery-heart-variant"),
+            StateOfHealthSensorEntity(client, self, "bp_cycle_soh", const.CYCLE_SOH, enabled=False, diagnostic=True).with_icon("mdi:battery-heart-variant"),
             MilliVoltSensorEntity(client, self, "bp_cell_max_vol", const.MAX_CELL_VOLT, enabled=False, diagnostic=True),
             MilliVoltSensorEntity(client, self, "bp_cell_min_vol", const.MIN_CELL_VOLT, enabled=False, diagnostic=True),
             TempSensorEntity(client, self, "bp_max_cell_temp", const.MAX_CELL_TEMP, enabled=False, diagnostic=True),
@@ -853,8 +840,8 @@ class OceanProInverter(DeltaPro3):
             result["ocean_batt_pwr"] = round(v, 2)
 
     def _decode_battery_bank(self, fields: FieldMap, result: dict[str, Any]) -> None:
-        """Bank stored / full energy and the online pack count — see F_BATT_STORE_ENERGY."""
-        for key, fnum in (("cms_batt_store_energy", F_BATT_STORE_ENERGY), ("cms_batt_full_energy", F_BATT_FULL_ENERGY)):
+        """Bank stored / full energy and the online pack count — see F_BATT_ENERGY."""
+        for key, fnum in F_BATT_ENERGY.items():
             v = _first(fields, fnum, WIRE_VARINT)
             if v is not None:
                 result[key] = v
@@ -887,16 +874,16 @@ class OceanProInverter(DeltaPro3):
         slot = int(slot) if isinstance(slot, (int, float)) else 0
         pack = self._bp_slots.setdefault(slot, {})
 
-        volt = flat.get(P_BP_VOLTAGE)
-        if isinstance(volt, (int, float)) and BP_V_RAW_MIN <= volt <= BP_V_RAW_MAX:
-            pack["v"] = float(volt)  # mV
-        amp = flat.get(P_BP_CURRENT)
-        if isinstance(amp, (int, float)):
-            pack["a"] = float(amp)  # mA
-        for state_key, (path, _bank_key, _rollup) in BP_ROLLUP_FIELDS.items():
-            v = flat.get(path)
-            if isinstance(v, (int, float)):
-                pack[state_key] = float(v)
+        volt = _flat_num(flat, F_BP_VOLTAGE)
+        if volt is not None and BP_MV_MIN <= volt <= BP_MV_MAX:
+            pack["v"] = volt  # mV
+        amp = _flat_num(flat, F_BP_CURRENT)
+        if amp is not None:
+            pack["a"] = amp  # mA
+        for bank_key, (field, _rollup) in BP_ROLLUP_FIELDS.items():
+            v = _flat_num(flat, field)
+            if v is not None:
+                pack[bank_key] = v
 
         # Recompute the whole bank from scratch each frame rather than
         # incrementally: N is tiny (a handful of packs) and this is not a hot
@@ -916,15 +903,17 @@ class OceanProInverter(DeltaPro3):
         # count. A pack already offline at restart is PackLifetimeEnergySensorEntity's job.
         # Only the two counters gate: protobuf leaves zero-valued fields out of a frame, so a field
         # such as cycles on a new pack may never arrive, and waiting on it would hold back every
-        # bank figure. Such a field drops out of its max / min; a sum still needs every pack.
-        reporting = [p for p in self._bp_slots.values() if "chg_wh" in p and "dsg_wh" in p]
-        if self._bp_online and len(reporting) == len(self._bp_slots) >= self._bp_online:
-            for state_key, (_path, bank_key, rollup) in BP_ROLLUP_FIELDS.items():
-                values = [p[state_key] for p in reporting if state_key in p]
-                if not values or (rollup == "sum" and len(values) < len(reporting)):
-                    continue
-                v = sum(values) if rollup == "sum" else max(values) if rollup == "max" else min(values)
-                params[bank_key] = int(v) if v.is_integer() else round(v, 2)
+        # bank figure. Such a field just drops out of its max / min.
+        packs = list(self._bp_slots.values())
+        if (
+            self._bp_online
+            and len(packs) >= self._bp_online
+            and all(k in p for p in packs for k in BP_COUNTERS)
+        ):
+            for bank_key, (_field, rollup) in BP_ROLLUP_FIELDS.items():
+                values = [p[bank_key] for p in packs if bank_key in p]
+                if values:
+                    _store_raw(params, bank_key, rollup(values))
         return True
 
 
