@@ -129,9 +129,10 @@ def _first(fields: FieldMap, no: int, wire_type: int) -> Any | None:
 
 
 if TYPE_CHECKING:
-    from custom_components.ecoflow_cloud.entities import BaseSensorEntity, EcoFlowDictEntity
+    from custom_components.ecoflow_cloud.entities import EcoFlowDictEntity
 
-    _CircuitNamedBase = BaseSensorEntity
+    # Both mixins use only what every data entity has, so sensors and binary sensors share them.
+    _CircuitNamedBase = EcoFlowDictEntity
     _PanelStateBase = EcoFlowDictEntity
 else:
     _CircuitNamedBase = object
@@ -529,10 +530,14 @@ class SmartHomePanel3(DeltaPro3):
                 partner = _first(_parse_fields(link), 2, WIRE_VARINT)
                 if partner is not None:
                     self._meta.setdefault(n, {})["partner"] = partner
+            self._decode_circuit_meta(n, meta, result)
         # Persist labels across restart/reload, but only when they change.
         if self._meta != before:
             self._save_meta()
         self._publish_meta(result)
+
+    def _decode_circuit_meta(self, n: int, meta: FieldMap, result: dict[str, Any]) -> None:
+        """Hook for panels that read more from circuit n's metadata message; none here."""
 
     def _combine_split_phase(self, result: dict[str, Any]) -> None:
         """Fold each 240V pair onto its primary (lower-numbered) leg.
