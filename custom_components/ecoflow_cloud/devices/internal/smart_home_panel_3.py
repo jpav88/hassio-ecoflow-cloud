@@ -132,14 +132,12 @@ if TYPE_CHECKING:
     from custom_components.ecoflow_cloud.entities import EcoFlowDictEntity
 
     # Both mixins use only what every data entity has, so sensors and binary sensors share them.
-    _CircuitNamedBase = EcoFlowDictEntity
-    _PanelStateBase = EcoFlowDictEntity
+    _EntityMixinBase = EcoFlowDictEntity
 else:
-    _CircuitNamedBase = object
-    _PanelStateBase = object
+    _EntityMixinBase = object
 
 
-class _CircuitNamed(_CircuitNamedBase):
+class _CircuitNamed(_EntityMixinBase):
     """Mixin: name a per-circuit entity from the device-provided circuit label.
 
     The SHP3 streams circuit labels (`ch_N_name`) over the first ~minute,
@@ -197,7 +195,7 @@ class NamedCircuitAmp(_CircuitNamed, AmpSensorEntity):
     pass
 
 
-class _PanelState(_PanelStateBase):
+class _PanelState(_EntityMixinBase):
     """Mixin: unavailable once the panel-state value is PANEL_STATE_STALE_S old.
 
     These values arrive only in the 120 s full frames and hold in between, so

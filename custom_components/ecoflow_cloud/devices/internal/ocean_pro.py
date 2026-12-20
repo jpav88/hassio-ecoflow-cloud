@@ -173,9 +173,7 @@ BATT_P_MAX = 30_000.0  # bank charge/discharge peaks ~21 kW; abs above this is r
 #   pack voltage to 0.03% (38,475 frames), and the temperatures follow the season (25-35 °C in
 #   October, 10-16 °C in December for a garage install).
 # Each 32/177 message carries ONE pack, tagged by slot (a single MQTT frame often batches several
-# of them; see _decode_envelopes), so bank figures accumulate per slot: voltage AVERAGES, current
-# and lifetime energy SUM, cycles and the cell maxima take the highest pack and health and the
-# cell minima the lowest, packs = slot count.
+# of them; see _decode_envelopes), so bank figures are rolled up across slots.
 BATTERY_PACK_CMD = (32, 177)
 P_CMDFUNC, P_CMDID = "1.8", "1.9"  # header cmdFunc / cmdId in the flattened frame
 P_BP_SLOT = "1.1.5"  # 32/177: pack slot index
@@ -195,16 +193,14 @@ BP_ROLLUP_FIELDS: dict[str, tuple[int, Callable[[list[float]], float]]] = {
     "bp_max_cell_temp": (33, max),  # °C
     "bp_min_cell_temp": (34, min),  # °C
 }
-# The lifetime counters. Per slot they are kept as a running total plus the pack's last reading
-# (see _count) and saved across restarts, so a pack that is offline when HA starts stays in the
-# bank sum and a replaced pack does not restart it.
+# The lifetime counters: kept per slot as a running total plus the pack's last reading (see
+# _count), and saved across restarts.
 BP_COUNTERS = ("bp_accu_chg_energy", "bp_accu_dsg_energy")
-BP_COUNTER_STATE = frozenset(BP_COUNTERS + tuple(f"{k}_last" for k in BP_COUNTERS))
 PACK_SAVE_DELAY_S = 60
 # Bank-level battery figures the inverter itself publishes on 254/21 (u32 varints, names from the
 # app's dev_apl_comm.proto). Stored energy equals the sum of the packs' own remaining energy
-# [bp_remain_energy, 29] exactly (43,006 Wh = 43,006 Wh on 12-15); the online count is what the
-# lifetime-energy sums wait for (see _decode_battery_pack).
+# [bp_remain_energy, 29] exactly (43,006 Wh = 43,006 Wh on 12-15). The pack rollups wait for
+# the online count (see _decode_battery_pack).
 F_BATT_ENERGY = {"cms_batt_store_energy": 1682, "cms_batt_full_energy": 462}  # Wh
 F_BP_ONLINE_CNT = 1472  # cms_bp_online_cnt
 # Charge/discharge remaining time in minutes (cms_chg_rem_time / cms_dsg_rem_time, 254/21 fields
@@ -316,8 +312,8 @@ GRID_METER_FIELDS: dict[int, tuple[str, str, str]] = {
 CIRCUIT_ON_SUBFIELD = 1
 # Grid leg current in mA (ct1_current / ct2_current, HR61 254/21 fields 1485/1486) — the
 # precision the inherited whole-amp pair (958/959) rounds away. Confirmed by apparent power
-# (see GRID_METER_FIELDS). About 1 panel frame in 30 carries 958/959
-# without these, so the leg current is read from these alone rather than from both.
+# (see GRID_METER_FIELDS). About 1 panel frame in 30 carries 958/959 without these, so the leg
+# current is read from these alone rather than from both.
 F_CT_CURRENT = {"shp_grid_l1_amp": 1485, "shp_grid_l2_amp": 1486}
 CT_UNUSED = 0xFFFFFF  # "no CT" value; the inverter carries it on these field numbers
 
@@ -423,9 +419,8 @@ class OceanPanel(SmartHomePanel3):
     unchanged (only the circuit geometry is overridden), as are its Operating Mode
     and Grid sensors.
 
-    Adds the live grid-side metering block (254 fields 964..967), confirmed
-    2026-09-16 to track two off-grid/on-grid cycles and kept raw pending unit ID;
-    see GRID_METER_FIELDS.
+    Adds per-leg grid reactive / apparent power (254 fields 964..967, see
+    GRID_METER_FIELDS), per-circuit on/off, and leg currents from the mA fields.
 
     Grid Power is signed here (+ import / - export): unlike a Delta Pro 3 behind an SHP3,
     an OCEAN Pro exports solar. Its energy is therefore integrated as separate import and
@@ -549,11 +544,11 @@ class OceanProInverter(DeltaPro3):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Per-slot latest pack readings, keyed by slot index. Each 32/177 frame carries
-        # one pack; the bank rollup reads across all slots seen so far. The lifetime counters
-        # in it are restored from _pack_store; _bp_heard is the slots heard since startup.
+        # Latest readings of each pack slot heard since startup. Each 32/177 frame carries
+        # one pack; the bank rollup reads across all slots seen so far.
         self._bp_slots: dict[int, dict[str, float]] = {}
-        self._bp_heard: set[int] = set()
+        # Lifetime counters of every slot ever seen (see _count), restored from _pack_store.
+        self._bp_counters: dict[int, dict[str, float]] = {}
         self._save_pending = False
         # Packs the inverter reports online (254/21) and its last charge/discharge state; see
         # _decode_battery_pack and _decode_remaining_time.
@@ -574,7 +569,7 @@ class OceanProInverter(DeltaPro3):
         await super().async_restore_state()
         data = await self._pack_store.async_load()
         if data:
-            self._bp_slots = {int(slot): dict(counters) for slot, counters in data.items()}
+            self._bp_counters = {int(slot): dict(counters) for slot, counters in data.items()}
 
     @override
     def sensors(self, client: EcoflowApiClient) -> list[SensorEntity]:
@@ -857,18 +852,15 @@ class OceanProInverter(DeltaPro3):
         state = result.get("cms_chg_dsg_state")
         if state is not None:
             self._chg_dsg_state = int(state)
-        if self._chg_dsg_state is None:
-            # After a restart the estimates can arrive before the first state. Leave the sensors
-            # unknown until it does: 0 would mean an empty battery.
-            result.pop("cms_chg_rem_time", None)
-            result.pop("cms_dsg_rem_time", None)
-            return
         for key, active in (("cms_chg_rem_time", CHG_DSG_CHARGING), ("cms_dsg_rem_time", CHG_DSG_DISCHARGING)):
-            # A frame with the state clears the estimate that no longer applies even when the
-            # estimate itself is absent: it is sent only when it changes, so it may not come
-            # again soon. The estimate that does apply is left alone until its own field
-            # arrives; zeroing it here made it blink to 0 on every state frame.
-            if self._chg_dsg_state != active and (state is not None or key in result):
+            if self._chg_dsg_state is None:
+                # After a restart the estimates can arrive before the first state. Leave the
+                # sensors unknown until it does: 0 would mean an empty battery.
+                result.pop(key, None)
+            elif self._chg_dsg_state != active and (state is not None or key in result):
+                # A frame with the state clears the estimate that no longer applies even when the
+                # estimate itself is absent: it is sent only when it changes, so it may not come
+                # again soon. The one that does apply waits for its own field.
                 result[key] = 0
 
     def _decode_battery_pack(self, flat: dict[str, Any], params: dict[str, Any]) -> bool:
@@ -895,10 +887,9 @@ class OceanProInverter(DeltaPro3):
             if v is None:
                 continue
             if bank_key in BP_COUNTERS:
-                counted |= _count(pack, bank_key, v)
+                counted |= _count(self._bp_counters.setdefault(slot, {}), bank_key, v)
             else:
                 pack[bank_key] = v
-        self._bp_heard.add(slot)
         if counted:
             self._save_counters()
 
@@ -911,7 +902,7 @@ class OceanProInverter(DeltaPro3):
         amps = [p["a"] for p in self._bp_slots.values() if "a" in p]
         if amps:
             params["bp_current_raw"] = round(sum(amps), 1)
-        params["bp_packs"] = len(self._bp_heard)
+        params["bp_packs"] = len(self._bp_slots)
         # Bank figures wait until every pack the inverter reports online has been heard since
         # startup with both lifetime counters, or the first minute after a restart would roll up
         # one or two packs. Only the counters gate: protobuf leaves zero-valued fields out of a
@@ -920,13 +911,12 @@ class OceanProInverter(DeltaPro3):
         # The sums then run over every slot ever seen, including a pack that has dropped out (the
         # online count read 3 during the 10-29 firmware update) or was offline at startup, held at
         # its saved count, so the totals never step down: HA would read that as a meter reset.
-        heard = [self._bp_slots[s] for s in self._bp_heard]
         if (
             self._bp_online
-            and len(heard) >= self._bp_online
-            and all(k in p for p in heard for k in BP_COUNTERS)
+            and len(self._bp_slots) >= self._bp_online
+            and all(k in self._bp_counters.get(s, {}) for s in self._bp_slots for k in BP_COUNTERS)
         ):
-            packs = list(self._bp_slots.values())
+            packs = [*self._bp_slots.values(), *self._bp_counters.values()]
             for bank_key, (_field, rollup) in BP_ROLLUP_FIELDS.items():
                 values = [p[bank_key] for p in packs if bank_key in p]
                 if values:
@@ -947,13 +937,10 @@ class OceanProInverter(DeltaPro3):
     def _counter_data(self) -> dict[str, dict[str, float]]:
         self._save_pending = False
         # dict() snapshots each slot: the decode thread may be writing to it.
-        return {
-            str(slot): {k: v for k, v in dict(pack).items() if k in BP_COUNTER_STATE}
-            for slot, pack in list(self._bp_slots.items())
-        }
+        return {str(slot): dict(counters) for slot, counters in list(self._bp_counters.items())}
 
 
-def _count(pack: dict[str, float], key: str, raw: float) -> bool:
+def _count(counters: dict[str, float], key: str, raw: float) -> bool:
     """Advance a slot's lifetime total by its pack's counter; True if the counter moved.
 
     The total starts at the pack's own lifetime count and then adds each increase. A counter
@@ -961,12 +948,12 @@ def _count(pack: dict[str, float], key: str, raw: float) -> bool:
     so the total keeps its value and counts on from the new pack's reading; the bank total
     never steps down, and the old pack's history is not counted again.
     """
-    last = pack.get(f"{key}_last")
+    last = counters.get(f"{key}_last")
     if last is None:
-        pack[key] = raw
+        counters[key] = raw
     elif raw > last:
-        pack[key] += raw - last
-    pack[f"{key}_last"] = raw
+        counters[key] += raw - last
+    counters[f"{key}_last"] = raw
     return raw != last
 
 
