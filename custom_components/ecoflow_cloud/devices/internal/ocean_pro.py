@@ -857,6 +857,12 @@ class OceanProInverter(DeltaPro3):
         state = result.get("cms_chg_dsg_state")
         if state is not None:
             self._chg_dsg_state = int(state)
+        if self._chg_dsg_state is None:
+            # After a restart the estimates can arrive before the first state. Leave the sensors
+            # unknown until it does: 0 would mean an empty battery.
+            result.pop("cms_chg_rem_time", None)
+            result.pop("cms_dsg_rem_time", None)
+            return
         for key, active in (("cms_chg_rem_time", CHG_DSG_CHARGING), ("cms_dsg_rem_time", CHG_DSG_DISCHARGING)):
             # A frame with the state clears the estimate that no longer applies even when the
             # estimate itself is absent: it is sent only when it changes, so it may not come
